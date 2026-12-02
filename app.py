@@ -2776,6 +2776,11 @@ if "app_page" not in st.session_state:
 
 app_page = st.session_state["app_page"]
 
+# Neue Karteninstanz nur beim Betreten des Dashboards.
+if app_page == "Start" and st.session_state.get("_dashboard_previous_page") != "Start":
+    st.session_state["_dashboard_map_epoch"] = st.session_state.get("_dashboard_map_epoch", 0) + 1
+st.session_state["_dashboard_previous_page"] = app_page
+
 def go_page(page):
     st.session_state["app_page"] = page
     st.session_state.pop("_map_selected_polter_id", None)
@@ -3059,18 +3064,30 @@ if app_page == "Start":
         st.markdown("<div class='panel-heading'>🗺️ <b>Polter auf der Karte</b></div>",unsafe_allow_html=True)
         map_df=dash_df[~dash_df["status"].isin(["Abgefahren","Erledigt"])].copy() if not dash_df.empty else pd.DataFrame()
         map_pts=map_df.dropna(subset=["lat","lon"]).copy() if not map_df.empty else pd.DataFrame()
-        if map_pts.empty: st.info("Aktuell sind keine offenen Polter mit Standort vorhanden.")
+        if not map_pts.empty:
+            for coord in ("lat", "lon"):
+                map_pts[coord] = pd.to_numeric(map_pts[coord], errors="coerce")
+            map_pts = map_pts[map_pts["lat"].between(-90, 90) & map_pts["lon"].between(-180, 180)]
+        dashboard_map_key = f"dashboard_polter_map_{st.session_state.get('_dashboard_map_epoch', 0)}"
+        if map_pts.empty:
+            st.info("Aktuell sind keine offenen Polter mit Standort vorhanden.")
+            mp = folium.Map(location=[47.8, 12.0], zoom_start=7, tiles="OpenStreetMap")
+            st_folium(mp, use_container_width=True, height=430, key=dashboard_map_key, returned_objects=[])
         else:
             suppliers=sorted([str(x) for x in map_pts["lieferant"].fillna("").unique().tolist() if str(x)])
             colors=fixed_supplier_colors(
                 dash_df["lieferant"].fillna("").astype(str).tolist()
             )
-            mp=folium.Map(location=[float(map_pts["lat"].mean()),float(map_pts["lon"].mean())],zoom_start=8,tiles="OpenStreetMap")
+            south, north = float(map_pts["lat"].min()), float(map_pts["lat"].max())
+            west, east = float(map_pts["lon"].min()), float(map_pts["lon"].max())
+            mp = folium.Map(location=[(south+north)/2, (west+east)/2], zoom_start=14, tiles="OpenStreetMap")
+            if south != north or west != east:
+                mp.fit_bounds([[south, west], [north, east]], padding=(35, 35), max_zoom=14)
             for _,r in map_pts.iterrows():
                 supplier=str(r.get("lieferant") or ""); liste=str(r.get("holzliste") or "-"); los=str(r.get("los") or "-"); polter=str(r.get("polter_nr") or "-")
                 pop=f"<b>{supplier or '-'}</b><br>Frächter: {r.get('fraechter') or '-'}<br>Bereitstellung: {r.get('bereitstellung') or '-'}<br>Liste: {liste}<br>Los: {los}<br>Polter: {polter}<br>Lagerort: {r.get('lagerort') or '-'}<br>Holzart: {r.get('holzart') or '-'} {r.get('sortiment') or ''}<br>RM aktuell: {r.get('menge_rm_aktuell') if pd.notna(r.get('menge_rm_aktuell')) else '-'}"
                 folium.Marker([float(r["lat"]),float(r["lon"])],tooltip=f"{supplier} · {r.get('bereitstellung') or ''} · Liste {liste} · Los {los} · Polter {polter}",popup=folium.Popup(pop,max_width=380),icon=folium.DivIcon(html=polter_pin_html(colors.get(supplier,"#3D6B4F"),size=38,abgefahren_anteil=polter_abfuhr_anteil(r)),icon_size=(38,46),icon_anchor=(19,46),class_name="polter-div-icon")).add_to(mp)
-            st_folium(mp,use_container_width=True,height=430,key="dashboard_polter_map",returned_objects=[])
+            st_folium(mp,use_container_width=True,height=430,key=dashboard_map_key,returned_objects=[])
 
     with act_col:
         st.markdown("<div class='panel-heading'>◷ <b>Letzte Aktivitäten</b></div>",unsafe_allow_html=True)
