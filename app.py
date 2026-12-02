@@ -1,4 +1,5 @@
 import math
+from html import escape
 
 import io
 import zipfile
@@ -22,6 +23,20 @@ def n(v):
         return None
 
 def pages_from_bytes(data):
+    # Parser can also run independently of Streamlit in regression tests.
+    if 'st' in globals():
+        import hashlib
+        key = hashlib.sha256(data).hexdigest()
+        entry = st.session_state.get('_hoiz_pdf_pages')
+        if entry and entry[0] == key:
+            return list(entry[1])
+        pages = _extract_pdf_pages(data)
+        st.session_state['_hoiz_pdf_pages'] = (key, tuple(pages))
+        return pages
+    return _extract_pdf_pages(data)
+
+
+def _extract_pdf_pages(data):
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         return [p.extract_text(x_tolerance=2, y_tolerance=2) or "" for p in pdf.pages]
 
@@ -1502,7 +1517,9 @@ def auth_cloud():
 # Nach sign_in_with_password / set_session trägt dieser Client das JWT des
 # angemeldeten Benutzers. Dadurch greifen die RLS-Policies in Supabase.
 # Der SUPABASE_SECRET_KEY wird für den normalen App-Betrieb NICHT verwendet.
-AUTH_SB = auth_cloud()
+if '_hoiz_auth_client' not in st.session_state:
+    st.session_state['_hoiz_auth_client'] = auth_cloud()
+AUTH_SB = st.session_state['_hoiz_auth_client']
 SB = AUTH_SB
 
 # Dauerhafte Anmeldung im Browser.
@@ -1579,7 +1596,18 @@ def restore_auth_session():
     access = st.session_state.get("auth_access_token", "")
     refresh = st.session_state.get("auth_refresh_token", "")
 
-    # Solange der Streamlit-Tab lebt, zuerst die vorhandene Sitzung verwenden.
+    # Reuse the session-local client, not a global shared client.
+    if access and refresh:
+        try:
+            session = AUTH_SB.auth.get_session()
+            if session and session.user and str(session.user.id) == current_user_id() and float(session.expires_at or 0) > time.time() + 90:
+                if session.refresh_token != refresh:
+                    save_auth_cookie(session.refresh_token)
+                st.session_state["auth_access_token"] = session.access_token
+                st.session_state["auth_refresh_token"] = session.refresh_token
+                return True
+        except Exception:
+            pass
     if access and refresh:
         try:
             res = AUTH_SB.auth.set_session(access, refresh)
@@ -1589,7 +1617,7 @@ def restore_auth_session():
 
     # Nach Browser/App-Schließen ist session_state leer. Dann reicht der
     # langlebige Refresh-Token aus dem Browser-Cookie.
-    if AUTH_COOKIES:
+    if AUTH_COOKIES and not st.session_state.get("_hoiz_logged_out"):
         try:
             encrypted = AUTH_COOKIES.get(AUTH_COOKIE_NAME)
         except Exception:
@@ -1607,6 +1635,8 @@ def restore_auth_session():
     return False
 
 def sign_out_user():
+    _invalidate_data()
+    st.session_state.pop("_hoiz_pdf_pages", None)
     if AUTH_SB:
         try:
             AUTH_SB.auth.sign_out()
@@ -1615,6 +1645,10 @@ def sign_out_user():
     for k in ["auth_access_token", "auth_refresh_token", "auth_user_id", "auth_user_email"]:
         st.session_state.pop(k, None)
     clear_auth_cookie()
+    for key in list(st.session_state.keys()):
+        if key != "polter_cookie_manager_v3":
+            st.session_state.pop(key, None)
+    st.session_state["_hoiz_logged_out"] = True
 
 
 def local_db():
@@ -1661,6 +1695,9 @@ def local_db():
     con.commit()
     return con
 
+if SB is None:
+    st.error("Supabase ist nicht konfiguriert. Öffentlicher Betrieb ohne Benutzertrennung ist deaktiviert.")
+    st.stop()
 CON = local_db() if SB is None else None
 
 # Dauerhafte, pro Benutzer eindeutige Lieferantenfarben.
@@ -1700,7 +1737,7 @@ def fixed_supplier_colors(names):
     uid = str(current_user_id() or "") if SB else "local"
     if SB:
         try:
-            existing = SB.table("lieferantenfarben").select("lieferant,farbe").eq("user_id", uid).execute().data or []
+            existing = _cached_data("farben", lambda: _paged(lambda: SB.table("lieferantenfarben").select("lieferant,farbe").eq("user_id", uid).order("lieferant")))
         except Exception:
             st.error(
                 "Die Lieferantenfarben-Tabelle ist nicht eingerichtet. "
@@ -1734,6 +1771,7 @@ def fixed_supplier_colors(names):
 
         if SB:
             try:
+                _invalidate_data()
                 SB.table("lieferantenfarben").insert({
                     "user_id": uid, "lieferant": name, "farbe": color
                 }).execute()
@@ -1751,9 +1789,43 @@ def fixed_supplier_colors(names):
     return {name: mapping[name] for name in names}
 
 
+def _invalidate_data():
+    for key in list(st.session_state.keys()):
+        if key.startswith('_hoiz_cache_'):
+            st.session_state.pop(key, None)
+
+
+def _cached_data(key, loader, ttl=20):
+    # Nur innerhalb der jeweiligen Browsersitzung, niemals global.
+    key = '_hoiz_cache_' + str(current_user_id()) + '_' + key
+    item = st.session_state.get(key)
+    if item is not None and time.monotonic() - item[0] < ttl:
+        return item[1]
+    result = loader()
+    st.session_state[key] = (time.monotonic(), result)
+    return result
+
+
+def _paged(query_factory):
+    result = []
+    offset = 0
+    while True:
+        batch = query_factory().range(offset, offset + 499).execute().data or []
+        if not batch:
+            return result
+        result.extend(batch)
+        offset += len(batch)
+
+
 def df_all():
     if SB:
-        data = SB.table("polter").select("*").eq("user_id", current_user_id()).order("id", desc=True).execute().data
+        return _cached_data('polter', _df_all_uncached).copy(deep=True)
+    return _df_all_uncached()
+
+
+def _df_all_uncached():
+    if SB:
+        data = _paged(lambda: SB.table("polter").select("*").eq("user_id", current_user_id()).order("id", desc=True))
         df = pd.DataFrame(data) if data else pd.DataFrame(columns=["id"]+FIELDS)
     else:
         df = pd.read_sql_query("SELECT * FROM polter ORDER BY id DESC", CON)
@@ -1764,15 +1836,21 @@ def df_all():
 
 
 def df_abfuhren(pid=None):
+    if SB:
+        return _cached_data('abfuhren_' + str(pid), lambda: _df_abfuhren_uncached(pid)).copy(deep=True)
+    return _df_abfuhren_uncached(pid)
+
+
+def _df_abfuhren_uncached(pid=None):
     """
     Abfuhrhistorie laden. Bei Supabase wird die separate Tabelle 'abfuhren'
     verwendet; lokal die SQLite-Tabelle.
     """
     if SB:
-        q = SB.table("abfuhren").select("*").eq("user_id", current_user_id()).order("gebucht_am", desc=True)
-        if pid is not None:
-            q = q.eq("polter_id", int(pid))
-        data = q.execute().data
+        def query():
+            q = SB.table("abfuhren").select("*").eq("user_id", current_user_id()).order("gebucht_am", desc=True).order("id", desc=True)
+            return q.eq("polter_id", int(pid)) if pid is not None else q
+        data = _paged(query)
         return pd.DataFrame(data) if data else pd.DataFrame(
             columns=["id","polter_id","abgefahren_rm","abgefahren_fm","rest_rm","rest_fm","gebucht_am"]
         )
@@ -1807,6 +1885,7 @@ def record_abfuhr(pid, abgefahren_rm, abgefahren_fm, rest_rm, rest_fm):
     }
 
     if SB:
+        _invalidate_data()
         SB.table("abfuhren").insert(rec).execute()
     else:
         CON.execute(
@@ -1843,6 +1922,7 @@ def save_rows(rows):
         return 0
 
     now = datetime.now().isoformat(timespec="seconds")
+    _invalidate_data()
     existing = df_all()
 
     keycols = ["bereitstellung","holzliste","hab","los","polter_nr","quelle_datei"]
@@ -1883,6 +1963,7 @@ def save_rows(rows):
 
     if SB:
         # Eine einzige Netzwerkoperation statt einer pro Polter.
+        _invalidate_data()
         SB.table("polter").insert(new_rows).execute()
     else:
         vals = [[r.get(c) for c in FIELDS] for r in new_rows]
@@ -1901,6 +1982,7 @@ def update_polter(pid, rm, fm, status, note, lat, lon):
         "geaendert_am": datetime.now().isoformat(timespec="seconds")
     }
     if SB:
+        _invalidate_data()
         SB.table("polter").update(values).eq("id", int(pid)).eq("user_id", current_user_id()).execute()
     else:
         CON.execute("""
@@ -1917,6 +1999,7 @@ def update_polter_coordinates(pid, lat, lon):
         "geaendert_am": datetime.now().isoformat(timespec="seconds")
     }
     if SB:
+        _invalidate_data()
         SB.table("polter").update(values).eq("id", int(pid)).eq("user_id", current_user_id()).execute()
     else:
         CON.execute(
@@ -1935,7 +2018,9 @@ def delete_group(name):
 
     if SB:
         if ids:
+            _invalidate_data()
             SB.table("abfuhren").delete().in_("polter_id", ids).eq("user_id", current_user_id()).execute()
+        _invalidate_data()
         SB.table("polter").delete().eq("bereitstellung", str(name)).eq("user_id", current_user_id()).execute()
     else:
         if ids:
@@ -1946,7 +2031,9 @@ def delete_group(name):
 
 def delete_one(pid):
     if SB:
+        _invalidate_data()
         SB.table("abfuhren").delete().eq("polter_id", int(pid)).eq("user_id", current_user_id()).execute()
+        _invalidate_data()
         SB.table("polter").delete().eq("id", int(pid)).eq("user_id", current_user_id()).execute()
     else:
         CON.execute("DELETE FROM abfuhren WHERE polter_id=?", (int(pid),))
@@ -2574,6 +2661,7 @@ def backup_center():
                             ids = [int(x) for x in current_df["id"].dropna().tolist()]
                             chunk_size = 200
                             for i in range(0, len(ids), chunk_size):
+                                _invalidate_data()
                                 SB.table("polter").delete().in_(
                                     "id", ids[i:i + chunk_size]
                                 ).eq("user_id", current_user_id()).execute()
@@ -2595,6 +2683,7 @@ def backup_center():
                     if SB:
                         chunk_size = 200
                         for i in range(0, len(cleaned), chunk_size):
+                            _invalidate_data()
                             SB.table("polter").insert(
                                 cleaned[i:i + chunk_size]
                             ).execute()
@@ -2665,12 +2754,63 @@ if AUTH_SB and not current_user_id():
                         st.session_state["auth_user_email"] = str(res.user.email or email.strip())
                         st.session_state["auth_access_token"] = res.session.access_token
                         st.session_state["auth_refresh_token"] = res.session.refresh_token
+                        st.session_state.pop("_hoiz_logged_out", None)
                         save_auth_cookie(res.session.refresh_token)
                         st.rerun()
                     else:
                         st.error("Anmeldung nicht möglich. Bitte Zugangsdaten prüfen.")
                 except Exception:
                     st.error("Anmeldung fehlgeschlagen. Bitte E-Mail-Adresse und Passwort prüfen.")
+        with st.expander("Noch kein Konto? Jetzt registrieren"):
+            with st.form("signup_form", clear_on_submit=True):
+                signup_email = st.text_input("E-Mail-Adresse", key="signup_email")
+                signup_pw = st.text_input("Passwort (mindestens 12 Zeichen)", type="password", key="signup_pw")
+                signup_repeat = st.text_input("Passwort wiederholen", type="password", key="signup_repeat")
+                signup_submit = st.form_submit_button("Konto erstellen", use_container_width=True)
+            if signup_submit:
+                if "@" not in signup_email or len(signup_pw) < 12 or signup_pw != signup_repeat:
+                    st.error("Bitte gültige E-Mail-Adresse und zwei übereinstimmende Passwörter mit mindestens 12 Zeichen eingeben.")
+                else:
+                    try:
+                        AUTH_SB.auth.sign_up({"email": signup_email.strip(), "password": signup_pw})
+                        st.success("Falls die Registrierung möglich ist, erhältst du eine Bestätigungs-E-Mail. Danach kannst du dich anmelden.")
+                    except Exception:
+                        st.error("Registrierung derzeit nicht möglich. Bitte später erneut versuchen.")
+        with st.expander("Passwort vergessen?"):
+            st.caption("Du erhältst einen Bestätigungscode per E-Mail.")
+            with st.form("recovery_request", clear_on_submit=True):
+                recovery_email = st.text_input("E-Mail-Adresse", key="recovery_request_email")
+                request_code = st.form_submit_button("Code anfordern")
+            if request_code:
+                try:
+                    auth_cloud().auth.reset_password_for_email(recovery_email.strip())
+                except Exception:
+                    pass
+                st.info("Falls ein Konto existiert und der Versand möglich ist, erhältst du einen Code.")
+            with st.form("recovery_verify", clear_on_submit=True):
+                reset_email = st.text_input("E-Mail-Adresse", key="reset_email")
+                reset_code = st.text_input("Code aus der E-Mail", key="reset_code")
+                reset_pw = st.text_input("Neues Passwort (mindestens 12 Zeichen)", type="password")
+                reset_repeat = st.text_input("Neues Passwort wiederholen", type="password")
+                reset_submit = st.form_submit_button("Passwort ändern")
+            if reset_submit:
+                if len(reset_pw) < 12 or reset_pw != reset_repeat:
+                    st.error("Bitte zwei gleiche Passwörter mit mindestens 12 Zeichen eingeben.")
+                else:
+                    recovery_client = auth_cloud()
+                    try:
+                        verified = recovery_client.auth.verify_otp({"email": reset_email.strip(), "token": reset_code.strip(), "type": "recovery"})
+                        if not verified.session:
+                            raise ValueError("Keine Recovery-Sitzung")
+                        recovery_client.auth.update_user({"password": reset_pw})
+                        st.success("Passwort geändert. Du kannst dich jetzt anmelden.")
+                    except Exception:
+                        st.error("Passwortänderung fehlgeschlagen. Bitte Code prüfen oder neu anfordern.")
+                    finally:
+                        try:
+                            recovery_client.auth.sign_out()
+                        except Exception:
+                            pass
     st.stop()
 
 # Pin-Helfer und Abfuhrberechnung vor allen Kartenansichten definieren.
@@ -2812,7 +2952,7 @@ if app_page == "Start":
         if st.button("💾  Backup", key="side_backup", use_container_width=True):
             backup_center()
         if SB:
-            st.markdown(f"<div class='side-user'>Angemeldet als<br><b>{current_user_email()}</b></div>", unsafe_allow_html=True)
+            st.markdown(f"<div class='side-user'>Angemeldet als<br><b>{escape(current_user_email())}</b></div>", unsafe_allow_html=True)
             if st.button("↪  Abmelden", key="logout_user", use_container_width=True):
                 sign_out_user(); st.rerun()
 else:
