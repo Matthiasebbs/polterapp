@@ -1041,8 +1041,8 @@ PARSERS = [
     ("WBV Pfarrkirchen / BayernAtlas", parse_bayernatlas),
 ]
 
-def parse_pdf_bytes(data, filename):
-    pages = pages_from_bytes(data)
+def parse_pdf_bytes(data, filename, pages=None):
+    pages = pages_from_bytes(data) if pages is None else list(pages)
     attempts = []
     best = []
     best_name = ""
@@ -1064,14 +1064,14 @@ def parse_pdf_bytes(data, filename):
 
 
 
-def pruefe_pdf_vollstaendigkeit(data, filename, rows, fmt):
+def pruefe_pdf_vollstaendigkeit(data, filename, rows, fmt, pages=None):
     """Unabhängiger Positionsabgleich VOR dem Speichern.
 
     Für jedes unterstützte Format werden sichtbare Positionskennungen
     aus dem PDF mit den tatsächlich erzeugten Datensätzen verglichen.
     Unbekannte Layouts erhalten ausdrücklich KEINE grüne Vollständigkeitsmeldung.
     """
-    pages = pages_from_bytes(data)
+    pages = pages_from_bytes(data) if pages is None else list(pages)
     text = "\n".join(pages)
     first = pages[0] if pages else ""
     expected = set()
@@ -1700,7 +1700,7 @@ def fixed_supplier_colors(names):
     uid = str(current_user_id() or "") if SB else "local"
     if SB:
         try:
-            existing = SB.table("lieferantenfarben").select("lieferant,farbe").eq("user_id", uid).execute().data or []
+            existing = _fetch_all_pages(lambda: SB.table("lieferantenfarben").select("lieferant,farbe").eq("user_id", uid).order("lieferant"))
         except Exception:
             st.error(
                 "Die Lieferantenfarben-Tabelle ist nicht eingerichtet. "
@@ -1751,9 +1751,24 @@ def fixed_supplier_colors(names):
     return {name: mapping[name] for name in names}
 
 
+def _fetch_all_pages(query_factory, page_size=500):
+    """Benutzerspezifische Abfragen vollständig laden, ohne API-Zeilenlimit."""
+    result = []
+    offset = 0
+    while True:
+        batch = query_factory().range(offset, offset + page_size - 1).execute().data or []
+        if not batch:
+            return result
+        result.extend(batch)
+        offset += len(batch)
+        if len(batch) < page_size:
+            return result
+
+
 def df_all():
     if SB:
-        data = SB.table("polter").select("*").eq("user_id", current_user_id()).order("id", desc=True).execute().data
+        uid = current_user_id()
+        data = _fetch_all_pages(lambda: SB.table("polter").select("*").eq("user_id", uid).order("id", desc=True))
         df = pd.DataFrame(data) if data else pd.DataFrame(columns=["id"]+FIELDS)
     else:
         df = pd.read_sql_query("SELECT * FROM polter ORDER BY id DESC", CON)
@@ -1769,10 +1784,11 @@ def df_abfuhren(pid=None):
     verwendet; lokal die SQLite-Tabelle.
     """
     if SB:
-        q = SB.table("abfuhren").select("*").eq("user_id", current_user_id()).order("gebucht_am", desc=True)
-        if pid is not None:
-            q = q.eq("polter_id", int(pid))
-        data = q.execute().data
+        uid = current_user_id()
+        def query():
+            q = SB.table("abfuhren").select("*").eq("user_id", uid).order("gebucht_am", desc=True).order("id", desc=True)
+            return q.eq("polter_id", int(pid)) if pid is not None else q
+        data = _fetch_all_pages(query)
         return pd.DataFrame(data) if data else pd.DataFrame(
             columns=["id","polter_id","abgefahren_rm","abgefahren_fm","rest_rm","rest_fm","gebucht_am"]
         )
@@ -1849,11 +1865,7 @@ def save_rows(rows):
     existing_keys = set()
 
     if not existing.empty:
-        for _, er in existing.iterrows():
-            existing_keys.add(tuple(
-                str(er.get(c) if pd.notna(er.get(c)) else "")
-                for c in keycols
-            ))
+        existing_keys = set(existing.reindex(columns=keycols).fillna("").astype(str).itertuples(index=False, name=None))
 
     new_rows = []
     for row in rows:
@@ -3133,8 +3145,9 @@ if app_page == "Bereitstellung einlesen":
             for f in uploads:
                 try:
                     data = f.getvalue()
-                    rows, fmt, attempts = parse_pdf_bytes(data, f.name)
-                    check = pruefe_pdf_vollstaendigkeit(data, f.name, rows, fmt)
+                    pages = pages_from_bytes(data)
+                    rows, fmt, attempts = parse_pdf_bytes(data, f.name, pages=pages)
+                    check = pruefe_pdf_vollstaendigkeit(data, f.name, rows, fmt, pages=pages)
                     if check["state"] in ("partial", "error"):
                         # Bei unvollständiger Erkennung NICHT teilweise speichern.
                         results.append({"filename":f.name,"state":"partial",
