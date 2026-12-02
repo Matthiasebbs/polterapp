@@ -1535,6 +1535,8 @@ def _decrypt_refresh_token(value):
 def save_auth_cookie(refresh_token):
     if not AUTH_COOKIES or not refresh_token:
         return
+    if st.session_state.get("_cookie_saved_refresh_token") == refresh_token:
+        return
     encrypted = _encrypt_refresh_token(refresh_token)
     if encrypted:
         AUTH_COOKIES.set(
@@ -1543,8 +1545,10 @@ def save_auth_cookie(refresh_token):
             expires_at=datetime.now() + timedelta(days=180),
             key="set_polter_auth_cookie",
         )
+        st.session_state["_cookie_saved_refresh_token"] = refresh_token
 
 def clear_auth_cookie():
+    st.session_state.pop("_cookie_saved_refresh_token", None)
     if not AUTH_COOKIES:
         return
     try:
@@ -1778,7 +1782,7 @@ def df_all():
     return df
 
 
-def df_abfuhren(pid=None):
+def df_abfuhren(pid=None, limit=None):
     """
     Abfuhrhistorie laden. Bei Supabase wird die separate Tabelle 'abfuhren'
     verwendet; lokal die SQLite-Tabelle.
@@ -1788,7 +1792,7 @@ def df_abfuhren(pid=None):
         def query():
             q = SB.table("abfuhren").select("*").eq("user_id", uid).order("gebucht_am", desc=True).order("id", desc=True)
             return q.eq("polter_id", int(pid)) if pid is not None else q
-        data = _fetch_all_pages(query)
+        data = query().limit(int(limit)).execute().data or [] if limit is not None else _fetch_all_pages(query)
         return pd.DataFrame(data) if data else pd.DataFrame(
             columns=["id","polter_id","abgefahren_rm","abgefahren_fm","rest_rm","rest_fm","gebucht_am"]
         )
@@ -3038,10 +3042,6 @@ if app_page == "Start":
         private_count=int(dash_df.get("quelle_datei",pd.Series(index=dash_df.index,dtype=str)).fillna("").astype(str).str.contains("Private Bauernpartie",case=False,regex=False).sum())
     else: total_count=active_count=completed_count=private_count=0
 
-    hero_css=""
-    if hero_path.exists():
-        hero_b64=base64.b64encode(hero_path.read_bytes()).decode("ascii")
-        hero_css=f"background-image:url(data:image/jpeg;base64,{hero_b64});"
     st.markdown('''
     <div class="dashboard-clean-head">
       <div class="dashboard-clean-title">Digitaler Hoizplotz</div>
@@ -3075,7 +3075,7 @@ if app_page == "Start":
     with act_col:
         st.markdown("<div class='panel-heading'>◷ <b>Letzte Aktivitäten</b></div>",unsafe_allow_html=True)
         activities=[]
-        try: adf=df_abfuhren()
+        try: adf=df_abfuhren(limit=12)
         except Exception: adf=pd.DataFrame()
         lookup={int(r["id"]):str(r.get("polter_nr") or "") for _,r in dash_df.dropna(subset=["id"]).iterrows()} if not dash_df.empty else {}
         if not adf.empty:
@@ -3649,11 +3649,7 @@ if app_page == "Polter verwalten":
             use_container_width=True,
             height=610,
             key=f"polter_map_{app_page.lower().replace(' ', '_')}",
-            returned_objects=[
-                "last_clicked",
-                "last_object_clicked",
-                "last_object_clicked_tooltip"
-            ]
+            returned_objects=[]
         )
 
         if isinstance(map_state, dict):
@@ -3743,7 +3739,7 @@ if app_page == "Polter verwalten":
                     if click_signature != old_signature:
                         st.session_state["_last_map_click_signature"] = click_signature
                         st.session_state["_map_selected_polter_id"] = clicked_id
-                        st.rerun()
+                        # Der nachfolgende Editor übernimmt die Auswahl im selben Durchlauf.
 
             if raw_click_signature:
                 st.session_state["_last_seen_map_click_signature"] = raw_click_signature
@@ -4135,641 +4131,653 @@ if app_page == "Polter verwalten":
     )
 
 if app_page == "Abfuhr":
-    st.markdown("## Abfuhr")
-    st.caption("Polter über Filter, Auswahlfeld oder direkt über die Karte auswählen und eine Abfuhr anlegen.")
-    left, right = st.columns([1.45, 1])
-    with left:
-        st.subheader("2. Karte")
+    import time
+    snapshot_started = time.monotonic()
 
-        map_view = view[~view["status"].isin(["Abgefahren", "Erledigt"])].copy()
-        pts = map_view.dropna(subset=["lat", "lon"]).copy()
-        missing = len(map_view) - len(pts)
+    @st.fragment
+    def render_abfuhr_page():
+        if time.monotonic() - snapshot_started > 30:
+            st.rerun(scope="app")
+        st.markdown("## Abfuhr")
+        if st.button("Bestand aktualisieren", key="refresh_abfuhr_v3"):
+            st.rerun(scope="app")
+        st.caption("Polter über Filter, Auswahlfeld oder direkt über die Karte auswählen und eine Abfuhr anlegen.")
+        left, right = st.columns([1.45, 1])
+        with left:
+            st.subheader("2. Karte")
 
-        visible_suppliers = sorted([x for x in map_view["lieferant"].dropna().unique() if x])
-        if visible_suppliers:
-            legend_html = " &nbsp; ".join(
-                f'<span style="display:inline-flex;align-items:center;margin-right:12px;">'
-                f'<span style="display:inline-block;width:12px;height:12px;border-radius:50%;'
-                f'background:{supplier_color_map.get(name, "#666666")};margin-right:5px;"></span>'
-                f'{name}</span>'
-                for name in visible_suppliers
-            )
-            st.markdown(legend_html, unsafe_allow_html=True)
+            map_view = view[~view["status"].isin(["Abgefahren", "Erledigt"])].copy()
+            pts = map_view.dropna(subset=["lat", "lon"]).copy()
+            missing = len(map_view) - len(pts)
 
-        abgefahren_count = int(view["status"].isin(["Abgefahren", "Erledigt"]).sum())
-        if abgefahren_count:
-            st.caption(f"{abgefahren_count} abgefahrene Polter sind ausgeblendet.")
-        if missing:
-            st.caption(
-                f"{missing} aktive Polter haben noch keine numerischen GPS-Koordinaten. "
-                "Diese können im Bereich „Abfuhr“ unter „Abfuhr anlegen“ manuell gesetzt werden."
-            )
+            visible_suppliers = sorted([x for x in map_view["lieferant"].dropna().unique() if x])
+            if visible_suppliers:
+                legend_html = " &nbsp; ".join(
+                    f'<span style="display:inline-flex;align-items:center;margin-right:12px;">'
+                    f'<span style="display:inline-block;width:12px;height:12px;border-radius:50%;'
+                    f'background:{supplier_color_map.get(name, "#666666")};margin-right:5px;"></span>'
+                    f'{name}</span>'
+                    for name in visible_suppliers
+                )
+                st.markdown(legend_html, unsafe_allow_html=True)
 
-        # Manueller Koordinatenmodus wird im Bereich "Abfuhr anlegen" aktiviert.
-        manual_pid = st.session_state.get("_coord_edit_polter_id")
-        manual_key = f"coord_manual_enabled_{manual_pid}" if manual_pid is not None else None
-        manual_enabled = bool(app_page == "Abfuhr" and manual_key and st.session_state.get(manual_key, False))
-
-        if manual_enabled:
-            st.warning(
-                "📍 Koordinatenmodus aktiv: Klicke auf der Karte auf den Standort des ausgewählten Polters. "
-                "Der Punkt wird zunächst nur vorgemerkt und erst mit „Speichern“ übernommen."
-            )
-
-        # Karte IMMER anzeigen – auch wenn die aktuelle Auswahl noch keine GPS-Punkte hat.
-        if not pts.empty:
-            center = [float(pts["lat"].mean()), float(pts["lon"].mean())]
-            zoom = 9
-        else:
-            # Falls im aktuellen Filter keine Koordinaten vorhanden sind, vorhandene
-            # Polter aus der gesamten Datenbank als Orientierung verwenden.
-            all_pts = df.dropna(subset=["lat", "lon"])
-            if not all_pts.empty:
-                center = [float(all_pts["lat"].mean()), float(all_pts["lon"].mean())]
-                zoom = 8
-            else:
-                # Süddeutschland/Österreich als neutraler Startpunkt.
-                center = [48.2, 11.5]
-                zoom = 7
-
-        mp = folium.Map(
-            location=center,
-            zoom_start=zoom,
-            tiles="OpenStreetMap"
-        )
-
-        for _, r in pts.iterrows():
-            liste = str(r["holzliste"] or "-")
-            los = str(r["los"] or "-")
-            polter = str(r["polter_nr"] or "-")
-            supplier_color = supplier_color_map.get(r["lieferant"], "#666666")
-
-            pop = f"""
-            <b>{r['lieferant']}</b><br>
-            Frächter: {r['fraechter'] or '-'}<br>
-            Bereitstellung: {r['bereitstellung']}<br>
-            Liste: {liste}<br>
-            Los: {los}<br>
-            Polter: {polter}<br>
-            Lagerort: {r['lagerort'] or '-'}<br>
-            Holzart: {r['holzart'] or '-'} {r['sortiment'] or ''}<br>
-            RM aktuell: {r['menge_rm_aktuell'] if pd.notna(r['menge_rm_aktuell']) else '-'}<br>
-            FM aktuell: {r['kubatur_fm_aktuell'] if pd.notna(r['kubatur_fm_aktuell']) else '-'}<br>
-            Status: {r['status']}
-            """
-
-            folium.Marker(
-                location=[float(r["lat"]), float(r["lon"])],
-                tooltip=(
-                    f"{r['lieferant']} · {r['bereitstellung']} · "
-                    f"Liste {liste} · Los {los} · Polter {polter}"
-                ),
-                popup=folium.Popup(pop, max_width=380),
-                icon=folium.DivIcon(
-                    html=polter_pin_html(supplier_color, size=42, abgefahren_anteil=polter_abfuhr_anteil(r)),
-                    icon_size=(42, 51),
-                    icon_anchor=(21, 51),
-                    class_name="polter-div-icon"
-                ),
-            ).add_to(mp)
-
-        # Markergröße abhängig vom Zoom:
-        # beim Herauszoomen kleiner, aber weiterhin gut sichtbar.
-        map_var = mp.get_name()
-        zoom_script = f"""
-        <script>
-        (function() {{
-            var mapObj = {map_var};
-
-            function updatePolterMarkerScale() {{
-                var z = mapObj.getZoom();
-
-                // Ziel:
-                // Zoom 13+ ≈ 100 %
-                // Zoom 10  ≈ 84 %
-                // Zoom 8   ≈ 72 %
-                // Zoom 6   ≈ 60 %
-                var scale = 0.60 + Math.max(0, Math.min(7, z - 6)) * 0.057;
-                scale = Math.max(0.60, Math.min(1.00, scale));
-
-                var nodes = document.querySelectorAll('.polter-marker-wrap');
-                nodes.forEach(function(node) {{
-                    node.style.transform = 'scale(' + scale + ')';
-                }});
-            }}
-
-            mapObj.on('zoomend', updatePolterMarkerScale);
-            mapObj.whenReady(updatePolterMarkerScale);
-            setTimeout(updatePolterMarkerScale, 150);
-        }})();
-        </script>
-        """
-        mp.get_root().html.add_child(folium.Element(zoom_script))
-
-        # Einen vorgemerkten manuellen Punkt zusätzlich sichtbar machen.
-        pending_pid = st.session_state.get("_manual_coord_pending_pid")
-        pending_lat = st.session_state.get("_manual_coord_pending_lat")
-        pending_lon = st.session_state.get("_manual_coord_pending_lon")
-        if (
-            manual_enabled
-            and pending_pid == manual_pid
-            and pending_lat is not None
-            and pending_lon is not None
-        ):
-            folium.Marker(
-                [float(pending_lat), float(pending_lon)],
-                tooltip="Neuer Standort – noch nicht gespeichert",
-                icon=folium.Icon(icon="map-marker")
-            ).add_to(mp)
-
-        map_state = st_folium(
-            mp,
-            use_container_width=True,
-            height=610,
-            key=f"polter_map_{app_page.lower().replace(' ', '_')}",
-            returned_objects=[
-                "last_clicked",
-                "last_object_clicked",
-                "last_object_clicked_tooltip"
-            ]
-        )
-
-        if isinstance(map_state, dict):
-            # Den letzten freien Kartenklick immer merken. Das verhindert,
-            # dass beim Einschalten des manuellen Modus ein alter Klick erneut
-            # als neuer Standort übernommen wird.
-            raw_click = map_state.get("last_clicked")
-            raw_click_signature = None
-            if isinstance(raw_click, dict):
-                raw_lat = raw_click.get("lat")
-                raw_lng = raw_click.get("lng")
-                if raw_lat is not None and raw_lng is not None:
-                    raw_click_signature = f"{float(raw_lat):.7f}|{float(raw_lng):.7f}"
-
-            # --------------------------------------------------------
-            # A) Manueller Koordinatenmodus
-            # --------------------------------------------------------
-            if manual_enabled and manual_pid is not None:
-                if isinstance(raw_click, dict):
-                    click_lat = raw_click.get("lat")
-                    click_lng = raw_click.get("lng")
-
-                    if click_lat is not None and click_lng is not None:
-                        ignore_signature = st.session_state.get("_manual_ignore_click_signature")
-                        accepted_signature = st.session_state.get("_manual_last_accepted_signature")
-
-                        # Nur einen wirklich NEUEN Klick übernehmen.
-                        if (
-                            raw_click_signature
-                            and raw_click_signature != ignore_signature
-                            and raw_click_signature != accepted_signature
-                        ):
-                            st.session_state["_manual_last_accepted_signature"] = raw_click_signature
-                            st.session_state["_manual_coord_pending_pid"] = int(manual_pid)
-                            st.session_state["_manual_coord_pending_lat"] = float(click_lat)
-                            st.session_state["_manual_coord_pending_lon"] = float(click_lng)
-                            # Kein zusätzlicher Rerun: der Kartenklick selbst hat den
-                            # aktuellen Durchlauf bereits ausgelöst.
-
-            # --------------------------------------------------------
-            # B) Normalmodus: Marker anklicken -> Polter auswählen
-            # --------------------------------------------------------
-            else:
-                clicked_obj = map_state.get("last_object_clicked")
-                clicked_tooltip = map_state.get("last_object_clicked_tooltip")
-
-                clicked_id = None
-                click_signature = None
-
-                if isinstance(clicked_obj, dict):
-                    click_lat = clicked_obj.get("lat")
-                    click_lng = clicked_obj.get("lng")
-
-                    if click_lat is not None and click_lng is not None:
-                        click_signature = f"{float(click_lat):.7f}|{float(click_lng):.7f}"
-
-                        coord_match = pts[
-                            (pts["lat"].astype(float) - float(click_lat)).abs() < 0.000001
-                        ]
-                        coord_match = coord_match[
-                            (coord_match["lon"].astype(float) - float(click_lng)).abs() < 0.000001
-                        ]
-
-                        if len(coord_match) == 1:
-                            clicked_id = int(coord_match.iloc[0]["id"])
-
-                if clicked_id is None and clicked_tooltip:
-                    clicked = str(clicked_tooltip)
-                    click_signature = clicked
-
-                    tooltip_match = view[
-                        view.apply(
-                            lambda rr: (
-                                str(rr["lieferant"]) in clicked
-                                and str(rr["bereitstellung"]) in clicked
-                                and f"Polter {rr['polter_nr']}" in clicked
-                            ),
-                            axis=1
-                        )
-                    ]
-
-                    if len(tooltip_match) == 1:
-                        clicked_id = int(tooltip_match.iloc[0]["id"])
-
-                if clicked_id is not None and app_page == "Abfuhr":
-                    old_signature = st.session_state.get("_last_map_click_signature")
-                    if click_signature != old_signature:
-                        st.session_state["_last_map_click_signature"] = click_signature
-                        st.session_state["_map_selected_polter_id"] = clicked_id
-                        st.rerun()
-
-            if raw_click_signature:
-                st.session_state["_last_seen_map_click_signature"] = raw_click_signature
-
-    with right:
-        st.subheader("Abfuhr anlegen")
-
-        # Immer alle noch nicht vollständig abgefahrenen Polter anbieten.
-        # Sidebar-Filter dürfen neu importierte Polter hier nicht "verstecken".
-        edit_view = view.copy()
-        edit_view["abfuhrstatus"] = edit_view.apply(berechne_abfuhrstatus, axis=1)
-        edit_view = edit_view[edit_view["abfuhrstatus"] != "Abgefahren"].copy()
-        edit_view = edit_view.sort_values("id", ascending=False)
-
-        if edit_view.empty:
-            st.info("Keine offenen oder teilweise abgefahrenen Polter zum Bearbeiten vorhanden.")
-        else:
-            ohne_gps_edit = int(edit_view[["lat","lon"]].isna().any(axis=1).sum())
-            if ohne_gps_edit:
+            abgefahren_count = int(view["status"].isin(["Abgefahren", "Erledigt"]).sum())
+            if abgefahren_count:
+                st.caption(f"{abgefahren_count} abgefahrene Polter sind ausgeblendet.")
+            if missing:
                 st.caption(
-                    f"{ohne_gps_edit} Polter haben noch keine GPS-Koordinaten und können "
-                    "über „Koordinaten manuell bearbeiten“ positioniert werden."
+                    f"{missing} aktive Polter haben noch keine numerischen GPS-Koordinaten. "
+                    "Diese können im Bereich „Abfuhr“ unter „Abfuhr anlegen“ manuell gesetzt werden."
                 )
 
-            opts = {}
-            for _, r in edit_view.iterrows():
+            # Manueller Koordinatenmodus wird im Bereich "Abfuhr anlegen" aktiviert.
+            manual_pid = st.session_state.get("_coord_edit_polter_id")
+            manual_key = f"coord_manual_enabled_{manual_pid}" if manual_pid is not None else None
+            manual_enabled = bool(app_page == "Abfuhr" and manual_key and st.session_state.get(manual_key, False))
+
+            if manual_enabled:
+                st.warning(
+                    "📍 Koordinatenmodus aktiv: Klicke auf der Karte auf den Standort des ausgewählten Polters. "
+                    "Der Punkt wird zunächst nur vorgemerkt und erst mit „Speichern“ übernommen."
+                )
+
+            # Karte IMMER anzeigen – auch wenn die aktuelle Auswahl noch keine GPS-Punkte hat.
+            if not pts.empty:
+                center = [float(pts["lat"].mean()), float(pts["lon"].mean())]
+                zoom = 9
+            else:
+                # Falls im aktuellen Filter keine Koordinaten vorhanden sind, vorhandene
+                # Polter aus der gesamten Datenbank als Orientierung verwenden.
+                all_pts = df.dropna(subset=["lat", "lon"])
+                if not all_pts.empty:
+                    center = [float(all_pts["lat"].mean()), float(all_pts["lon"].mean())]
+                    zoom = 8
+                else:
+                    # Süddeutschland/Österreich als neutraler Startpunkt.
+                    center = [48.2, 11.5]
+                    zoom = 7
+
+            mp = folium.Map(
+                location=center,
+                zoom_start=zoom,
+                tiles="OpenStreetMap"
+            )
+
+            for _, r in pts.iterrows():
                 liste = str(r["holzliste"] or "-")
                 los = str(r["los"] or "-")
                 polter = str(r["polter_nr"] or "-")
+                supplier_color = supplier_color_map.get(r["lieferant"], "#666666")
 
-                if str(r["lieferant"]) == "Unternehmensgruppe Toerring-Jettenbach":
-                    # Kurzes Törring-Muster:
-                    # Törring 64,4, Ndh_26_01 - 1.1,23.8
-                    bereit_menge = str(r["bereitstellung"]).split(",", 1)[0].strip().replace(".", ",")
-                    short_los = los if los not in ["", "-"] else re.sub(r"^Kaindl_", "", liste, flags=re.I)
-                    item_no = str(r["hab"] or polter)
+                pop = f"""
+                <b>{r['lieferant']}</b><br>
+                Frächter: {r['fraechter'] or '-'}<br>
+                Bereitstellung: {r['bereitstellung']}<br>
+                Liste: {liste}<br>
+                Los: {los}<br>
+                Polter: {polter}<br>
+                Lagerort: {r['lagerort'] or '-'}<br>
+                Holzart: {r['holzart'] or '-'} {r['sortiment'] or ''}<br>
+                RM aktuell: {r['menge_rm_aktuell'] if pd.notna(r['menge_rm_aktuell']) else '-'}<br>
+                FM aktuell: {r['kubatur_fm_aktuell'] if pd.notna(r['kubatur_fm_aktuell']) else '-'}<br>
+                Status: {r['status']}
+                """
 
-                    bem = str(r.get("bemerkung", "") or "")
-                    m_efm = re.search(r"Toerring_EFm_original=([\\d.]+)", bem)
-                    if m_efm:
-                        efm_original = m_efm.group(1)
-                    elif pd.notna(r["kubatur_fm_original"]):
-                        efm_original = f"{float(r['kubatur_fm_original']):g}"
-                    else:
-                        efm_original = "-"
+                folium.Marker(
+                    location=[float(r["lat"]), float(r["lon"])],
+                    tooltip=(
+                        f"{r['lieferant']} · {r['bereitstellung']} · "
+                        f"Liste {liste} · Los {los} · Polter {polter}"
+                    ),
+                    popup=folium.Popup(pop, max_width=380),
+                    icon=folium.DivIcon(
+                        html=polter_pin_html(supplier_color, size=42, abgefahren_anteil=polter_abfuhr_anteil(r)),
+                        icon_size=(42, 51),
+                        icon_anchor=(21, 51),
+                        class_name="polter-div-icon"
+                    ),
+                ).add_to(mp)
 
-                    label = (
-                        f"Törring {bereit_menge}, {short_los} - "
-                        f"{item_no}.{polter},{efm_original}"
-                    )
-                else:
-                    label = (
-                        f"{r['lieferant']} · {r['fraechter'] or '-'} · "
-                        f"{r['bereitstellung']} · Liste {liste} · Los {los} · Polter {polter}"
-                    )
+            # Markergröße abhängig vom Zoom:
+            # beim Herauszoomen kleiner, aber weiterhin gut sichtbar.
+            map_var = mp.get_name()
+            zoom_script = f"""
+            <script>
+            (function() {{
+                var mapObj = {map_var};
 
-                opts[label] = int(r["id"])
+                function updatePolterMarkerScale() {{
+                    var z = mapObj.getZoom();
 
-            option_labels = list(opts.keys())
+                    // Ziel:
+                    // Zoom 13+ ≈ 100 %
+                    // Zoom 10  ≈ 84 %
+                    // Zoom 8   ≈ 72 %
+                    // Zoom 6   ≈ 60 %
+                    var scale = 0.60 + Math.max(0, Math.min(7, z - 6)) * 0.057;
+                    scale = Math.max(0.60, Math.min(1.00, scale));
 
-            # Kartenklick hat Vorrang für die Vorwahl.
-            map_selected_id = st.session_state.get("_map_selected_polter_id")
-            if map_selected_id is not None:
-                target_label = next(
-                    (label for label in option_labels if opts[label] == int(map_selected_id)),
-                    None
-                )
-                if target_label:
-                    st.session_state["edit_polter_selector"] = target_label
+                    var nodes = document.querySelectorAll('.polter-marker-wrap');
+                    nodes.forEach(function(node) {{
+                        node.style.transform = 'scale(' + scale + ')';
+                    }});
+                }}
 
+                mapObj.on('zoomend', updatePolterMarkerScale);
+                mapObj.whenReady(updatePolterMarkerScale);
+                setTimeout(updatePolterMarkerScale, 150);
+            }})();
+            </script>
+            """
+            mp.get_root().html.add_child(folium.Element(zoom_script))
+
+            # Einen vorgemerkten manuellen Punkt zusätzlich sichtbar machen.
+            pending_pid = st.session_state.get("_manual_coord_pending_pid")
+            pending_lat = st.session_state.get("_manual_coord_pending_lat")
+            pending_lon = st.session_state.get("_manual_coord_pending_lon")
             if (
-                "edit_polter_selector" in st.session_state
-                and st.session_state["edit_polter_selector"] not in option_labels
+                manual_enabled
+                and pending_pid == manual_pid
+                and pending_lat is not None
+                and pending_lon is not None
             ):
-                st.session_state["edit_polter_selector"] = option_labels[0]
+                folium.Marker(
+                    [float(pending_lat), float(pending_lon)],
+                    tooltip="Neuer Standort – noch nicht gespeichert",
+                    icon=folium.Icon(icon="map-marker")
+                ).add_to(mp)
 
-            selected = st.selectbox(
-                "Polter auswählen",
-                option_labels,
-                key="edit_polter_selector"
+            map_state = st_folium(
+                mp,
+                use_container_width=True,
+                height=610,
+                key=f"polter_map_{app_page.lower().replace(' ', '_')}",
+                returned_objects=(
+                    ["last_clicked", "last_object_clicked", "last_object_clicked_tooltip"]
+                    if manual_enabled else ["last_object_clicked", "last_object_clicked_tooltip"]
+                )
             )
-            pid = opts[selected]
 
-            st.session_state["_coord_edit_polter_id"] = int(pid)
-            if map_selected_id is not None and pid == int(map_selected_id):
-                st.session_state.pop("_map_selected_polter_id", None)
+            if isinstance(map_state, dict):
+                # Den letzten freien Kartenklick immer merken. Das verhindert,
+                # dass beim Einschalten des manuellen Modus ein alter Klick erneut
+                # als neuer Standort übernommen wird.
+                raw_click = map_state.get("last_clicked")
+                raw_click_signature = None
+                if isinstance(raw_click, dict):
+                    raw_lat = raw_click.get("lat")
+                    raw_lng = raw_click.get("lng")
+                    if raw_lat is not None and raw_lng is not None:
+                        raw_click_signature = f"{float(raw_lat):.7f}|{float(raw_lng):.7f}"
 
-            row_match = df[df["id"] == pid]
-            if row_match.empty:
-                st.warning("Dieser Polter ist nicht mehr verfügbar. Bitte Seite neu laden.")
-            else:
-                selected_row = row_match.iloc[0]
+                # --------------------------------------------------------
+                # A) Manueller Koordinatenmodus
+                # --------------------------------------------------------
+                if manual_enabled and manual_pid is not None:
+                    if isinstance(raw_click, dict):
+                        click_lat = raw_click.get("lat")
+                        click_lng = raw_click.get("lng")
 
-                @st.fragment
-                def render_polter_editor(pid, row):
-                    def safe_num(value, default=0.0):
-                        try:
-                            if pd.isna(value):
-                                return float(default)
-                            return float(value)
-                        except Exception:
-                            return float(default)
+                        if click_lat is not None and click_lng is not None:
+                            ignore_signature = st.session_state.get("_manual_ignore_click_signature")
+                            accepted_signature = st.session_state.get("_manual_last_accepted_signature")
 
-                    UMR_FACTOR = 1.5
-                    EPS = 0.0005
-
-                    old_rm = safe_num(row["menge_rm_aktuell"])
-                    old_fm = safe_num(row["kubatur_fm_aktuell"])
-                    original_rm = safe_num(row["menge_rm_original"])
-
-                    selected_pid_key = "_edit_selected_pid"
-                    previous_pid = st.session_state.get(selected_pid_key)
-
-                    # Beim Wechsel wirklich alle alten Eingabewerte des Editors entfernen.
-                    if previous_pid != pid:
-                        for key in list(st.session_state.keys()):
+                            # Nur einen wirklich NEUEN Klick übernehmen.
                             if (
-                                str(key).startswith("edit_rm_")
-                                or str(key).startswith("edit_fm_")
-                                or str(key).startswith("edit_status_")
-                                or str(key).startswith("edit_note_")
-                                or str(key).startswith("edit_lat_")
-                                or str(key).startswith("edit_lon_")
+                                raw_click_signature
+                                and raw_click_signature != ignore_signature
+                                and raw_click_signature != accepted_signature
                             ):
-                                st.session_state.pop(key, None)
+                                st.session_state["_manual_last_accepted_signature"] = raw_click_signature
+                                st.session_state["_manual_coord_pending_pid"] = int(manual_pid)
+                                st.session_state["_manual_coord_pending_lat"] = float(click_lat)
+                                st.session_state["_manual_coord_pending_lon"] = float(click_lng)
+                                # Kein zusätzlicher Rerun: der Kartenklick selbst hat den
+                                # aktuellen Durchlauf bereits ausgelöst.
 
-                        # Auch einen eventuell offenen Koordinatenmodus des alten Polters beenden.
-                        if previous_pid is not None:
-                            st.session_state.pop(f"coord_manual_enabled_{previous_pid}", None)
+                # --------------------------------------------------------
+                # B) Normalmodus: Marker anklicken -> Polter auswählen
+                # --------------------------------------------------------
+                else:
+                    clicked_obj = map_state.get("last_object_clicked")
+                    clicked_tooltip = map_state.get("last_object_clicked_tooltip")
 
-                        st.session_state[selected_pid_key] = pid
+                    clicked_id = None
+                    click_signature = None
 
-                    rm_key = f"edit_rm_{pid}"
-                    fm_key = f"edit_fm_{pid}"
-                    status_key = f"edit_status_{pid}"
-                    note_key = f"edit_note_{pid}"
-                    lat_key = f"edit_lat_{pid}"
-                    lon_key = f"edit_lon_{pid}"
+                    if isinstance(clicked_obj, dict):
+                        click_lat = clicked_obj.get("lat")
+                        click_lng = clicked_obj.get("lng")
 
-                    # Immer DB-Werte als Ausgangspunkt – keine zufälligen 0-Defaults.
-                    if rm_key not in st.session_state:
-                        st.session_state[rm_key] = old_rm
-                    if fm_key not in st.session_state:
-                        st.session_state[fm_key] = old_fm
-                    if status_key not in st.session_state:
-                        st.session_state[status_key] = str(row["status"] or "Offen")
-                    if note_key not in st.session_state:
-                        st.session_state[note_key] = row["interne_notiz"] or ""
-                    if lat_key not in st.session_state:
-                        st.session_state[lat_key] = safe_num(row["lat"])
-                    if lon_key not in st.session_state:
-                        st.session_state[lon_key] = safe_num(row["lon"])
+                        if click_lat is not None and click_lng is not None:
+                            click_signature = f"{float(click_lat):.7f}|{float(click_lng):.7f}"
 
-                    def automatic_status(rm_value):
-                        rm_value = safe_num(rm_value)
-                        if rm_value <= EPS:
-                            return "Abgefahren"
-                        if original_rm > 0 and rm_value < original_rm - EPS:
-                            return "Teilweise abgefahren"
-
-                        current_saved = str(row["status"] or "Offen")
-                        if current_saved in ["Teilweise abgefahren", "Abgefahren", "Erledigt"]:
-                            return "Offen"
-                        return current_saved
-
-                    def rm_changed():
-                        rm_value = safe_num(st.session_state.get(rm_key))
-                        st.session_state[fm_key] = round(rm_value / UMR_FACTOR, 3)
-                        st.session_state[status_key] = automatic_status(rm_value)
-
-                    def fm_changed():
-                        fm_value = safe_num(st.session_state.get(fm_key))
-                        rm_value = round(fm_value * UMR_FACTOR, 3)
-                        st.session_state[rm_key] = rm_value
-                        st.session_state[status_key] = automatic_status(rm_value)
-
-                    st.caption(
-                        "1,5 RM = 1 FM. Änderungen werden sofort vorgerechnet, "
-                        "dauerhaft aber erst mit „Speichern“ übernommen."
-                    )
-
-                    st.number_input(
-                        "Menge aktuell (RM)",
-                        min_value=0.0,
-                        step=0.1,
-                        format="%.3f",
-                        key=rm_key,
-                        on_change=rm_changed
-                    )
-
-                    st.number_input(
-                        "Festmeter aktuell (FM / EFm)",
-                        min_value=0.0,
-                        step=0.1,
-                        format="%.3f",
-                        key=fm_key,
-                        on_change=fm_changed
-                    )
-
-                    st.text_input("Status (automatisch)", key=status_key, disabled=True)
-                    st.text_area("Interne Notiz", key=note_key)
-
-                    manual_coord_key = f"coord_manual_enabled_{pid}"
-                    old_manual_state = bool(st.session_state.get(manual_coord_key, False))
-
-                    manual_coord_enabled = st.checkbox(
-                        "Koordinaten manuell bearbeiten",
-                        key=manual_coord_key,
-                        help=(
-                            "Aktivieren, links auf der Karte einmal auf den gewünschten Standort klicken "
-                            "und anschließend speichern."
-                        )
-                    )
-
-                    # Aktivieren/Deaktivieren des Kartenmodus braucht genau EINEN App-Rerun,
-                    # danach bleiben RM/FM-Eingaben innerhalb des Fragments schnell.
-                    last_mode_key = f"_manual_mode_last_{pid}"
-                    last_mode = st.session_state.get(last_mode_key, old_manual_state)
-
-                    if manual_coord_enabled != last_mode:
-                        st.session_state[last_mode_key] = manual_coord_enabled
-
-                        if manual_coord_enabled:
-                            st.session_state["_manual_ignore_click_signature"] = (
-                                st.session_state.get("_last_seen_map_click_signature")
-                            )
-                            st.session_state.pop("_manual_last_accepted_signature", None)
-                            st.session_state.pop("_manual_coord_pending_pid", None)
-                            st.session_state.pop("_manual_coord_pending_lat", None)
-                            st.session_state.pop("_manual_coord_pending_lon", None)
-                        else:
-                            st.session_state.pop("_manual_coord_pending_pid", None)
-                            st.session_state.pop("_manual_coord_pending_lat", None)
-                            st.session_state.pop("_manual_coord_pending_lon", None)
-                            st.session_state.pop("_manual_last_accepted_signature", None)
-
-                        st.rerun(scope="app")
-
-                    if manual_coord_enabled:
-                        st.info(
-                            "📍 Kartenmodus aktiv: links einmal auf den gewünschten Standort klicken. "
-                            "Der Punkt wird nur vorgemerkt, bis du speicherst."
-                        )
-
-                    # Kartenklick-Vorschau übernehmen.
-                    if (
-                        manual_coord_enabled
-                        and st.session_state.get("_manual_coord_pending_pid") == int(pid)
-                        and st.session_state.get("_manual_coord_pending_lat") is not None
-                        and st.session_state.get("_manual_coord_pending_lon") is not None
-                    ):
-                        pending_lat = float(st.session_state["_manual_coord_pending_lat"])
-                        pending_lon = float(st.session_state["_manual_coord_pending_lon"])
-
-                        # Nur setzen, wenn sich die Werte wirklich geändert haben.
-                        if abs(safe_num(st.session_state.get(lat_key)) - pending_lat) > 1e-9:
-                            st.session_state[lat_key] = pending_lat
-                        if abs(safe_num(st.session_state.get(lon_key)) - pending_lon) > 1e-9:
-                            st.session_state[lon_key] = pending_lon
-
-                        st.success(
-                            f"📍 Vorgemerkt: {pending_lat:.6f}, {pending_lon:.6f} – "
-                            "mit „Speichern“ übernehmen."
-                        )
-
-                    st.caption("GPS-Koordinaten:")
-                    st.number_input("Breitengrad", format="%.7f", key=lat_key)
-                    st.number_input("Längengrad", format="%.7f", key=lon_key)
-
-                    rm_preview = safe_num(st.session_state.get(rm_key))
-                    fm_preview = safe_num(st.session_state.get(fm_key))
-                    status_preview = str(st.session_state.get(status_key, "Offen"))
-
-                    if status_preview == "Abgefahren":
-                        st.success(
-                            f"Vorschau: {rm_preview:.3f} RM / {fm_preview:.3f} FM · Abgefahren"
-                        )
-                    elif status_preview == "Teilweise abgefahren":
-                        st.warning(
-                            f"Vorschau: {rm_preview:.3f} RM / {fm_preview:.3f} FM · Teilweise abgefahren"
-                        )
-
-                    if st.button("Speichern", type="primary", key=f"save_polter_{pid}"):
-                        rm_save = safe_num(st.session_state.get(rm_key))
-                        fm_save = safe_num(st.session_state.get(fm_key))
-                        status_save = automatic_status(rm_save)
-                        note_save = st.session_state.get(note_key, "")
-                        lat_save = safe_num(st.session_state.get(lat_key))
-                        lon_save = safe_num(st.session_state.get(lon_key))
-
-                        # Nur echte Verringerungen als Abfuhr protokollieren.
-                        # Beispiel: 30 RM -> 18 RM = 12 RM Abfuhr.
-                        if rm_save < old_rm - EPS:
-                            abgefahren_rm = round(old_rm - rm_save, 3)
-                            abgefahren_fm = round(abgefahren_rm / UMR_FACTOR, 3)
-                            record_abfuhr(
-                                pid,
-                                abgefahren_rm,
-                                abgefahren_fm,
-                                rm_save,
-                                fm_save
-                            )
-
-                        update_polter(
-                            pid,
-                            rm_save,
-                            fm_save,
-                            status_save,
-                            note_save,
-                            None if lat_save == 0 else lat_save,
-                            None if lon_save == 0 else lon_save
-                        )
-
-                        # Sämtlichen temporären Zustand dieses Polters entfernen.
-                        for k in [
-                            rm_key, fm_key, status_key, note_key, lat_key, lon_key,
-                            manual_coord_key, last_mode_key
-                        ]:
-                            st.session_state.pop(k, None)
-
-                        st.session_state.pop(selected_pid_key, None)
-                        st.session_state.pop("_manual_coord_pending_pid", None)
-                        st.session_state.pop("_manual_coord_pending_lat", None)
-                        st.session_state.pop("_manual_coord_pending_lon", None)
-                        st.session_state.pop("_manual_last_accepted_signature", None)
-                        st.session_state.pop("_manual_ignore_click_signature", None)
-
-                        st.success(
-                            f"Gespeichert: {rm_save:.3f} RM = {fm_save:.3f} FM · Status: {status_save}"
-                        )
-                        st.rerun(scope="app")
-
-                    with st.expander("🚚 Abfuhren", expanded=False):
-                        hist = df_abfuhren(pid)
-
-                        if hist.empty:
-                            st.caption("Für diesen Polter wurden bisher keine Abfuhren gebucht.")
-                        else:
-                            hist = hist.copy()
-                            hist["gebucht_am"] = pd.to_datetime(
-                                hist["gebucht_am"], errors="coerce"
-                            )
-                            hist["Datum / Uhrzeit"] = hist["gebucht_am"].dt.strftime(
-                                "%d.%m.%Y %H:%M"
-                            )
-
-                            show_hist = hist[
-                                ["Datum / Uhrzeit", "abgefahren_rm", "abgefahren_fm", "rest_rm", "rest_fm"]
-                            ].copy()
-                            show_hist.columns = [
-                                "Datum / Uhrzeit",
-                                "Abgefahren RM",
-                                "Abgefahren FM",
-                                "Rest RM",
-                                "Rest FM"
+                            coord_match = pts[
+                                (pts["lat"].astype(float) - float(click_lat)).abs() < 0.000001
+                            ]
+                            coord_match = coord_match[
+                                (coord_match["lon"].astype(float) - float(click_lng)).abs() < 0.000001
                             ]
 
-                            st.dataframe(
-                                show_hist,
-                                use_container_width=True,
-                                hide_index=True
+                            if len(coord_match) == 1:
+                                clicked_id = int(coord_match.iloc[0]["id"])
+
+                    if clicked_id is None and clicked_tooltip:
+                        clicked = str(clicked_tooltip)
+                        click_signature = clicked
+
+                        tooltip_match = view[
+                            view.apply(
+                                lambda rr: (
+                                    clicked == (f"{rr['lieferant']} · {rr['bereitstellung']} · "
+                                        f"Liste {str(rr['holzliste'] or '-')} · Los {str(rr['los'] or '-')} · Polter {str(rr['polter_nr'] or '-')}")
+                                ),
+                                axis=1
                             )
+                        ]
 
-                            st.caption(
-                                f"Gesamt abgefahren: "
-                                f"{hist['abgefahren_rm'].fillna(0).sum():,.3f} RM · "
-                                f"{hist['abgefahren_fm'].fillna(0).sum():,.3f} FM"
-                            )
+                        if len(tooltip_match) == 1:
+                            clicked_id = int(tooltip_match.iloc[0]["id"])
 
-                    a, b, c = st.columns(3)
-                    a.metric("Original RM", f"{safe_num(row['menge_rm_original']):,.3f}")
-                    b.metric("Aktuell RM", f"{safe_num(row['menge_rm_aktuell']):,.3f}")
-                    c.metric("Aktuell FM", f"{safe_num(row['kubatur_fm_aktuell']):,.3f}")
+                    if clicked_id is not None and app_page == "Abfuhr":
+                        old_signature = st.session_state.get("_last_map_click_signature")
+                        if click_signature != old_signature:
+                            st.session_state["_last_map_click_signature"] = click_signature
+                            st.session_state["_map_selected_polter_id"] = clicked_id
+                            # Der nachfolgende Editor übernimmt die Auswahl im selben Durchlauf.
 
-                    if pd.notna(row["lat"]) and pd.notna(row["lon"]):
-                        st.link_button(
-                            "📍 Google Maps",
-                            f"https://www.google.com/maps?q={row['lat']},{row['lon']}"
+                if raw_click_signature:
+                    st.session_state["_last_seen_map_click_signature"] = raw_click_signature
+
+        with right:
+            st.subheader("Abfuhr anlegen")
+
+            # Immer alle noch nicht vollständig abgefahrenen Polter anbieten.
+            # Sidebar-Filter dürfen neu importierte Polter hier nicht "verstecken".
+            edit_view = view.copy()
+            edit_view["abfuhrstatus"] = edit_view.apply(berechne_abfuhrstatus, axis=1)
+            edit_view = edit_view[edit_view["abfuhrstatus"] != "Abgefahren"].copy()
+            edit_view = edit_view.sort_values("id", ascending=False)
+
+            if edit_view.empty:
+                st.info("Keine offenen oder teilweise abgefahrenen Polter zum Bearbeiten vorhanden.")
+            else:
+                ohne_gps_edit = int(edit_view[["lat","lon"]].isna().any(axis=1).sum())
+                if ohne_gps_edit:
+                    st.caption(
+                        f"{ohne_gps_edit} Polter haben noch keine GPS-Koordinaten und können "
+                        "über „Koordinaten manuell bearbeiten“ positioniert werden."
+                    )
+
+                opts = {}
+                for _, r in edit_view.iterrows():
+                    liste = str(r["holzliste"] or "-")
+                    los = str(r["los"] or "-")
+                    polter = str(r["polter_nr"] or "-")
+
+                    if str(r["lieferant"]) == "Unternehmensgruppe Toerring-Jettenbach":
+                        # Kurzes Törring-Muster:
+                        # Törring 64,4, Ndh_26_01 - 1.1,23.8
+                        bereit_menge = str(r["bereitstellung"]).split(",", 1)[0].strip().replace(".", ",")
+                        short_los = los if los not in ["", "-"] else re.sub(r"^Kaindl_", "", liste, flags=re.I)
+                        item_no = str(r["hab"] or polter)
+
+                        bem = str(r.get("bemerkung", "") or "")
+                        m_efm = re.search(r"Toerring_EFm_original=([\\d.]+)", bem)
+                        if m_efm:
+                            efm_original = m_efm.group(1)
+                        elif pd.notna(r["kubatur_fm_original"]):
+                            efm_original = f"{float(r['kubatur_fm_original']):g}"
+                        else:
+                            efm_original = "-"
+
+                        label = (
+                            f"Törring {bereit_menge}, {short_los} - "
+                            f"{item_no}.{polter},{efm_original}"
                         )
-                    if row.get("map_link"):
-                        st.link_button("🗺️ Original-Kartenlink", row["map_link"])
+                    else:
+                        label = (
+                            f"{r['lieferant']} · {r['fraechter'] or '-'} · "
+                            f"{r['bereitstellung']} · Liste {liste} · Los {los} · Polter {polter}"
+                        )
 
-                    with st.expander("Einzelnen Polter löschen"):
-                        if st.checkbox("Löschen bestätigen", key=f"conf_{pid}"):
-                            if st.button("Polter endgültig löschen", key=f"del_{pid}"):
-                                delete_one(pid)
-                                st.rerun(scope="app")
+                    opts[label] = int(r["id"])
 
-                render_polter_editor(pid, selected_row)
+                option_labels = list(opts.keys())
+
+                # Kartenklick hat Vorrang für die Vorwahl.
+                map_selected_id = st.session_state.get("_map_selected_polter_id")
+                if map_selected_id is not None:
+                    target_label = next(
+                        (label for label in option_labels if opts[label] == int(map_selected_id)),
+                        None
+                    )
+                    if target_label:
+                        st.session_state["edit_polter_selector"] = target_label
+
+                if (
+                    "edit_polter_selector" in st.session_state
+                    and st.session_state["edit_polter_selector"] not in option_labels
+                ):
+                    st.session_state["edit_polter_selector"] = option_labels[0]
+
+                selected = st.selectbox(
+                    "Polter auswählen",
+                    option_labels,
+                    key="edit_polter_selector"
+                )
+                pid = opts[selected]
+
+                st.session_state["_coord_edit_polter_id"] = int(pid)
+                if map_selected_id is not None and pid == int(map_selected_id):
+                    st.session_state.pop("_map_selected_polter_id", None)
+
+                row_match = df[df["id"] == pid]
+                if row_match.empty:
+                    st.warning("Dieser Polter ist nicht mehr verfügbar. Bitte Seite neu laden.")
+                else:
+                    selected_row = row_match.iloc[0]
+
+                    @st.fragment
+                    def render_polter_editor(pid, row):
+                        if time.monotonic() - snapshot_started > 30:
+                            st.rerun(scope="app")
+                        def safe_num(value, default=0.0):
+                            try:
+                                if pd.isna(value):
+                                    return float(default)
+                                return float(value)
+                            except Exception:
+                                return float(default)
+
+                        UMR_FACTOR = 1.5
+                        EPS = 0.0005
+
+                        old_rm = safe_num(row["menge_rm_aktuell"])
+                        old_fm = safe_num(row["kubatur_fm_aktuell"])
+                        original_rm = safe_num(row["menge_rm_original"])
+
+                        selected_pid_key = "_edit_selected_pid"
+                        previous_pid = st.session_state.get(selected_pid_key)
+
+                        # Beim Wechsel wirklich alle alten Eingabewerte des Editors entfernen.
+                        if previous_pid != pid:
+                            for key in list(st.session_state.keys()):
+                                if (
+                                    str(key).startswith("edit_rm_")
+                                    or str(key).startswith("edit_fm_")
+                                    or str(key).startswith("edit_status_")
+                                    or str(key).startswith("edit_note_")
+                                    or str(key).startswith("edit_lat_")
+                                    or str(key).startswith("edit_lon_")
+                                ):
+                                    st.session_state.pop(key, None)
+
+                            # Auch einen eventuell offenen Koordinatenmodus des alten Polters beenden.
+                            if previous_pid is not None:
+                                st.session_state.pop(f"coord_manual_enabled_{previous_pid}", None)
+
+                            st.session_state[selected_pid_key] = pid
+
+                        rm_key = f"edit_rm_{pid}"
+                        fm_key = f"edit_fm_{pid}"
+                        status_key = f"edit_status_{pid}"
+                        note_key = f"edit_note_{pid}"
+                        lat_key = f"edit_lat_{pid}"
+                        lon_key = f"edit_lon_{pid}"
+
+                        # Immer DB-Werte als Ausgangspunkt – keine zufälligen 0-Defaults.
+                        if rm_key not in st.session_state:
+                            st.session_state[rm_key] = old_rm
+                        if fm_key not in st.session_state:
+                            st.session_state[fm_key] = old_fm
+                        if status_key not in st.session_state:
+                            st.session_state[status_key] = str(row["status"] or "Offen")
+                        if note_key not in st.session_state:
+                            st.session_state[note_key] = row["interne_notiz"] or ""
+                        if lat_key not in st.session_state:
+                            st.session_state[lat_key] = safe_num(row["lat"])
+                        if lon_key not in st.session_state:
+                            st.session_state[lon_key] = safe_num(row["lon"])
+
+                        def automatic_status(rm_value):
+                            rm_value = safe_num(rm_value)
+                            if rm_value <= EPS:
+                                return "Abgefahren"
+                            if original_rm > 0 and rm_value < original_rm - EPS:
+                                return "Teilweise abgefahren"
+
+                            current_saved = str(row["status"] or "Offen")
+                            if current_saved in ["Teilweise abgefahren", "Abgefahren", "Erledigt"]:
+                                return "Offen"
+                            return current_saved
+
+                        def rm_changed():
+                            rm_value = safe_num(st.session_state.get(rm_key))
+                            st.session_state[fm_key] = round(rm_value / UMR_FACTOR, 3)
+                            st.session_state[status_key] = automatic_status(rm_value)
+
+                        def fm_changed():
+                            fm_value = safe_num(st.session_state.get(fm_key))
+                            rm_value = round(fm_value * UMR_FACTOR, 3)
+                            st.session_state[rm_key] = rm_value
+                            st.session_state[status_key] = automatic_status(rm_value)
+
+                        st.caption(
+                            "1,5 RM = 1 FM. Änderungen werden sofort vorgerechnet, "
+                            "dauerhaft aber erst mit „Speichern“ übernommen."
+                        )
+
+                        st.number_input(
+                            "Menge aktuell (RM)",
+                            min_value=0.0,
+                            step=0.1,
+                            format="%.3f",
+                            key=rm_key,
+                            on_change=rm_changed
+                        )
+
+                        st.number_input(
+                            "Festmeter aktuell (FM / EFm)",
+                            min_value=0.0,
+                            step=0.1,
+                            format="%.3f",
+                            key=fm_key,
+                            on_change=fm_changed
+                        )
+
+                        st.text_input("Status (automatisch)", key=status_key, disabled=True)
+                        st.text_area("Interne Notiz", key=note_key)
+
+                        manual_coord_key = f"coord_manual_enabled_{pid}"
+                        old_manual_state = bool(st.session_state.get(manual_coord_key, False))
+
+                        manual_coord_enabled = st.checkbox(
+                            "Koordinaten manuell bearbeiten",
+                            key=manual_coord_key,
+                            help=(
+                                "Aktivieren, links auf der Karte einmal auf den gewünschten Standort klicken "
+                                "und anschließend speichern."
+                            )
+                        )
+
+                        # Aktivieren/Deaktivieren des Kartenmodus braucht genau EINEN App-Rerun,
+                        # danach bleiben RM/FM-Eingaben innerhalb des Fragments schnell.
+                        last_mode_key = f"_manual_mode_last_{pid}"
+                        last_mode = st.session_state.get(last_mode_key, old_manual_state)
+
+                        if manual_coord_enabled != last_mode:
+                            st.session_state[last_mode_key] = manual_coord_enabled
+
+                            if manual_coord_enabled:
+                                st.session_state["_manual_ignore_click_signature"] = (
+                                    st.session_state.get("_last_seen_map_click_signature")
+                                )
+                                st.session_state.pop("_manual_last_accepted_signature", None)
+                                st.session_state.pop("_manual_coord_pending_pid", None)
+                                st.session_state.pop("_manual_coord_pending_lat", None)
+                                st.session_state.pop("_manual_coord_pending_lon", None)
+                            else:
+                                st.session_state.pop("_manual_coord_pending_pid", None)
+                                st.session_state.pop("_manual_coord_pending_lat", None)
+                                st.session_state.pop("_manual_coord_pending_lon", None)
+                                st.session_state.pop("_manual_last_accepted_signature", None)
+
+                            st.rerun(scope="app")
+
+                        if manual_coord_enabled:
+                            st.info(
+                                "📍 Kartenmodus aktiv: links einmal auf den gewünschten Standort klicken. "
+                                "Der Punkt wird nur vorgemerkt, bis du speicherst."
+                            )
+
+                        # Kartenklick-Vorschau übernehmen.
+                        if (
+                            manual_coord_enabled
+                            and st.session_state.get("_manual_coord_pending_pid") == int(pid)
+                            and st.session_state.get("_manual_coord_pending_lat") is not None
+                            and st.session_state.get("_manual_coord_pending_lon") is not None
+                        ):
+                            pending_lat = float(st.session_state["_manual_coord_pending_lat"])
+                            pending_lon = float(st.session_state["_manual_coord_pending_lon"])
+
+                            # Nur setzen, wenn sich die Werte wirklich geändert haben.
+                            if abs(safe_num(st.session_state.get(lat_key)) - pending_lat) > 1e-9:
+                                st.session_state[lat_key] = pending_lat
+                            if abs(safe_num(st.session_state.get(lon_key)) - pending_lon) > 1e-9:
+                                st.session_state[lon_key] = pending_lon
+
+                            st.success(
+                                f"📍 Vorgemerkt: {pending_lat:.6f}, {pending_lon:.6f} – "
+                                "mit „Speichern“ übernehmen."
+                            )
+
+                        st.caption("GPS-Koordinaten:")
+                        st.number_input("Breitengrad", format="%.7f", key=lat_key)
+                        st.number_input("Längengrad", format="%.7f", key=lon_key)
+
+                        rm_preview = safe_num(st.session_state.get(rm_key))
+                        fm_preview = safe_num(st.session_state.get(fm_key))
+                        status_preview = str(st.session_state.get(status_key, "Offen"))
+
+                        if status_preview == "Abgefahren":
+                            st.success(
+                                f"Vorschau: {rm_preview:.3f} RM / {fm_preview:.3f} FM · Abgefahren"
+                            )
+                        elif status_preview == "Teilweise abgefahren":
+                            st.warning(
+                                f"Vorschau: {rm_preview:.3f} RM / {fm_preview:.3f} FM · Teilweise abgefahren"
+                            )
+
+                        if st.button("Speichern", type="primary", key=f"save_polter_{pid}"):
+                            rm_save = safe_num(st.session_state.get(rm_key))
+                            fm_save = safe_num(st.session_state.get(fm_key))
+                            status_save = automatic_status(rm_save)
+                            note_save = st.session_state.get(note_key, "")
+                            lat_save = safe_num(st.session_state.get(lat_key))
+                            lon_save = safe_num(st.session_state.get(lon_key))
+
+                            # Nur echte Verringerungen als Abfuhr protokollieren.
+                            # Beispiel: 30 RM -> 18 RM = 12 RM Abfuhr.
+                            if rm_save < old_rm - EPS:
+                                abgefahren_rm = round(old_rm - rm_save, 3)
+                                abgefahren_fm = round(abgefahren_rm / UMR_FACTOR, 3)
+                                record_abfuhr(
+                                    pid,
+                                    abgefahren_rm,
+                                    abgefahren_fm,
+                                    rm_save,
+                                    fm_save
+                                )
+
+                            update_polter(
+                                pid,
+                                rm_save,
+                                fm_save,
+                                status_save,
+                                note_save,
+                                None if lat_save == 0 else lat_save,
+                                None if lon_save == 0 else lon_save
+                            )
+
+                            # Sämtlichen temporären Zustand dieses Polters entfernen.
+                            for k in [
+                                rm_key, fm_key, status_key, note_key, lat_key, lon_key,
+                                manual_coord_key, last_mode_key
+                            ]:
+                                st.session_state.pop(k, None)
+
+                            st.session_state.pop(selected_pid_key, None)
+                            st.session_state.pop("_manual_coord_pending_pid", None)
+                            st.session_state.pop("_manual_coord_pending_lat", None)
+                            st.session_state.pop("_manual_coord_pending_lon", None)
+                            st.session_state.pop("_manual_last_accepted_signature", None)
+                            st.session_state.pop("_manual_ignore_click_signature", None)
+
+                            st.success(
+                                f"Gespeichert: {rm_save:.3f} RM = {fm_save:.3f} FM · Status: {status_save}"
+                            )
+                            st.rerun(scope="app")
+
+                        with st.expander("🚚 Abfuhren", expanded=False):
+                            if st.checkbox("Abfuhrhistorie anzeigen", key=f"show_history_{pid}"):
+                                hist = df_abfuhren(pid)
+
+                                if hist.empty:
+                                    st.caption("Für diesen Polter wurden bisher keine Abfuhren gebucht.")
+                                else:
+                                    hist = hist.copy()
+                                    hist["gebucht_am"] = pd.to_datetime(
+                                        hist["gebucht_am"], errors="coerce"
+                                    )
+                                    hist["Datum / Uhrzeit"] = hist["gebucht_am"].dt.strftime(
+                                        "%d.%m.%Y %H:%M"
+                                    )
+
+                                    show_hist = hist[
+                                        ["Datum / Uhrzeit", "abgefahren_rm", "abgefahren_fm", "rest_rm", "rest_fm"]
+                                    ].copy()
+                                    show_hist.columns = [
+                                        "Datum / Uhrzeit",
+                                        "Abgefahren RM",
+                                        "Abgefahren FM",
+                                        "Rest RM",
+                                        "Rest FM"
+                                    ]
+
+                                    st.dataframe(
+                                        show_hist,
+                                        use_container_width=True,
+                                        hide_index=True
+                                    )
+
+                                    st.caption(
+                                        f"Gesamt abgefahren: "
+                                        f"{hist['abgefahren_rm'].fillna(0).sum():,.3f} RM · "
+                                        f"{hist['abgefahren_fm'].fillna(0).sum():,.3f} FM"
+                                    )
+
+                        a, b, c = st.columns(3)
+                        a.metric("Original RM", f"{safe_num(row['menge_rm_original']):,.3f}")
+                        b.metric("Aktuell RM", f"{safe_num(row['menge_rm_aktuell']):,.3f}")
+                        c.metric("Aktuell FM", f"{safe_num(row['kubatur_fm_aktuell']):,.3f}")
+
+                        if pd.notna(row["lat"]) and pd.notna(row["lon"]):
+                            st.link_button(
+                                "📍 Google Maps",
+                                f"https://www.google.com/maps?q={row['lat']},{row['lon']}"
+                            )
+                        if row.get("map_link"):
+                            st.link_button("🗺️ Original-Kartenlink", row["map_link"])
+
+                        with st.expander("Einzelnen Polter löschen"):
+                            if st.checkbox("Löschen bestätigen", key=f"conf_{pid}"):
+                                if st.button("Polter endgültig löschen", key=f"del_{pid}"):
+                                    delete_one(pid)
+                                    st.rerun(scope="app")
+
+                    render_polter_editor(pid, selected_row)
 
 
+
+    render_abfuhr_page()
