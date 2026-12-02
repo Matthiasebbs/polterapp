@@ -2094,13 +2094,8 @@ def next_private_polter_number(supplier):
 
 
 def private_map_center():
-    """Sinnvoller Kartenstart anhand bereits vorhandener Polter."""
-    existing = df_all()
-    if not existing.empty:
-        pts = existing.dropna(subset=["lat", "lon"]).copy()
-        if not pts.empty:
-            return [float(pts["lat"].mean()), float(pts["lon"].mean())], 9
-    return [48.2, 11.5], 7
+    """Fester Kartenstart Rosenheim."""
+    return [47.8564, 12.1286], 9
 
 
 def clear_private_dialog_state():
@@ -3071,18 +3066,14 @@ if app_page == "Start":
         dashboard_map_key = f"dashboard_polter_map_{st.session_state.get('_dashboard_map_epoch', 0)}"
         if map_pts.empty:
             st.info("Aktuell sind keine offenen Polter mit Standort vorhanden.")
-            mp = folium.Map(location=[47.8, 12.0], zoom_start=7, tiles="OpenStreetMap")
+            mp = folium.Map(location=[47.8564, 12.1286], zoom_start=9, tiles="OpenStreetMap")
             st_folium(mp, use_container_width=True, height=430, key=dashboard_map_key, returned_objects=[])
         else:
             suppliers=sorted([str(x) for x in map_pts["lieferant"].fillna("").unique().tolist() if str(x)])
             colors=fixed_supplier_colors(
                 dash_df["lieferant"].fillna("").astype(str).tolist()
             )
-            south, north = float(map_pts["lat"].min()), float(map_pts["lat"].max())
-            west, east = float(map_pts["lon"].min()), float(map_pts["lon"].max())
-            mp = folium.Map(location=[(south+north)/2, (west+east)/2], zoom_start=14, tiles="OpenStreetMap")
-            if south != north or west != east:
-                mp.fit_bounds([[south, west], [north, east]], padding=(35, 35), max_zoom=14)
+            mp = folium.Map(location=[47.8564, 12.1286], zoom_start=9, tiles="OpenStreetMap")
             for _,r in map_pts.iterrows():
                 supplier=str(r.get("lieferant") or ""); liste=str(r.get("holzliste") or "-"); los=str(r.get("los") or "-"); polter=str(r.get("polter_nr") or "-")
                 pop=f"<b>{supplier or '-'}</b><br>Frächter: {r.get('fraechter') or '-'}<br>Bereitstellung: {r.get('bereitstellung') or '-'}<br>Liste: {liste}<br>Los: {los}<br>Polter: {polter}<br>Lagerort: {r.get('lagerort') or '-'}<br>Holzart: {r.get('holzart') or '-'} {r.get('sortiment') or ''}<br>RM aktuell: {r.get('menge_rm_aktuell') if pd.notna(r.get('menge_rm_aktuell')) else '-'}"
@@ -3555,21 +3546,9 @@ if app_page == "Polter verwalten":
                 "Der Punkt wird zunächst nur vorgemerkt und erst mit „Speichern“ übernommen."
             )
 
-        # Karte IMMER anzeigen – auch wenn die aktuelle Auswahl noch keine GPS-Punkte hat.
-        if not pts.empty:
-            center = [float(pts["lat"].mean()), float(pts["lon"].mean())]
-            zoom = 9
-        else:
-            # Falls im aktuellen Filter keine Koordinaten vorhanden sind, vorhandene
-            # Polter aus der gesamten Datenbank als Orientierung verwenden.
-            all_pts = df.dropna(subset=["lat", "lon"])
-            if not all_pts.empty:
-                center = [float(all_pts["lat"].mean()), float(all_pts["lon"].mean())]
-                zoom = 8
-            else:
-                # Süddeutschland/Österreich als neutraler Startpunkt.
-                center = [48.2, 11.5]
-                zoom = 7
+        # Fester Kartenstart Rosenheim.
+        center = [47.8564, 12.1286]
+        zoom = 9
 
         mp = folium.Map(
             location=center,
@@ -3877,8 +3856,8 @@ if app_page == "Polter verwalten":
                 ]
                 coord_zoom = 8
             else:
-                coord_center = [48.2, 11.5]
-                coord_zoom = 7
+                coord_center = [47.8564, 12.1286]
+                coord_zoom = 9
 
         pending_key = f"_manage_coord_pending_{missing_pid}"
         pending = st.session_state.get(pending_key)
@@ -4198,21 +4177,9 @@ if app_page == "Abfuhr":
                     "Der Punkt wird zunächst nur vorgemerkt und erst mit „Speichern“ übernommen."
                 )
 
-            # Karte IMMER anzeigen – auch wenn die aktuelle Auswahl noch keine GPS-Punkte hat.
-            if not pts.empty:
-                center = [float(pts["lat"].mean()), float(pts["lon"].mean())]
-                zoom = 9
-            else:
-                # Falls im aktuellen Filter keine Koordinaten vorhanden sind, vorhandene
-                # Polter aus der gesamten Datenbank als Orientierung verwenden.
-                all_pts = df.dropna(subset=["lat", "lon"])
-                if not all_pts.empty:
-                    center = [float(all_pts["lat"].mean()), float(all_pts["lon"].mean())]
-                    zoom = 8
-                else:
-                    # Süddeutschland/Österreich als neutraler Startpunkt.
-                    center = [48.2, 11.5]
-                    zoom = 7
+            # Fester Kartenstart Rosenheim.
+            center = [47.8564, 12.1286]
+            zoom = 9
 
             mp = folium.Map(
                 location=center,
