@@ -294,7 +294,9 @@ def parse_wbv_ebersberg(pages, filename):
 
     Besonderheiten:
     - Die Stückzahl kann fehlen und bleibt dann leer/None.
-    - Koord X ist bei diesem Format der Breitengrad, Koord Y der Längengrad.
+    - Die Reihenfolge von X/Y ist bei Ebersberg NICHT einheitlich
+      (BM26-0287: X = Breite; BM26-0506: X = Länge). Der Parser liest die
+      Spalten wie bisher; parse_pdf_bytes tauscht vertauschte Paare zentral.
     - RM ist die Mengenbasis; FM wird nach der App-Regel 1,5 RM = 1 FM berechnet.
     """
     first = pages[0] if pages else ""
@@ -1067,6 +1069,48 @@ def extract_fraechter_from_filename(filename):
 
     return ""
 
+# ============================================================
+# KOORDINATEN-PLAUSIBILITÄT
+# ============================================================
+# Arbeitsgebiet (Bayern / Österreich mit großzügigem Rand).
+# Manche Lieferanten schreiben X = Längengrad / Y = Breitengrad, andere
+# umgekehrt – teils sogar derselbe Lieferant in verschiedenen Belegen.
+# Statt jedem Parser eine feste Reihenfolge vorzuschreiben, wird jedes
+# Koordinatenpaar zentral geprüft und bei Bedarf getauscht.
+LAT_RANGE = (45.0, 56.0)
+LON_RANGE = (5.0, 18.0)
+
+
+def _in_range(value, rng):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(v) and rng[0] <= v <= rng[1]
+
+
+def koordinaten_vertauscht(lat, lon):
+    """True, wenn Breiten- und Längengrad offensichtlich vertauscht sind."""
+    return (
+        not (_in_range(lat, LAT_RANGE) and _in_range(lon, LON_RANGE))
+        and _in_range(lat, LON_RANGE)
+        and _in_range(lon, LAT_RANGE)
+    )
+
+
+def korrigiere_koordinaten(lat, lon):
+    """Gibt (lat, lon) zurück – vertauschte Werte werden automatisch getauscht."""
+    if lat is None or lon is None:
+        return lat, lon
+    if koordinaten_vertauscht(lat, lon):
+        return float(lon), float(lat)
+    return lat, lon
+
+
+def koordinaten_plausibel(lat, lon):
+    return _in_range(lat, LAT_RANGE) and _in_range(lon, LON_RANGE)
+
+
 PARSERS = [
     ("WBV Wasserburg", parse_wbv_wasserburg),
     ("München / Stadtwerke", parse_muenchen),
@@ -1097,6 +1141,8 @@ def parse_pdf_bytes(data, filename, pages=None):
     for row in best:
         if not str(row.get("fraechter", "") or "").strip():
             row["fraechter"] = fraechter or "Nicht angegeben"
+        # Vertauschte Koordinaten (Pin in Afrika) automatisch richtigstellen.
+        row["lat"], row["lon"] = korrigiere_koordinaten(row.get("lat"), row.get("lon"))
     return best, best_name, attempts
 
 
@@ -2049,6 +2095,7 @@ def save_rows(rows):
         if not str(r.get("fraechter", "") or "").strip():
             r["fraechter"] = "Nicht angegeben"
 
+        r["lat"], r["lon"] = korrigiere_koordinaten(r.get("lat"), r.get("lon"))
         r["status"] = "Offen"
         r["interne_notiz"] = ""
         r["importiert_am"] = now
@@ -3646,6 +3693,16 @@ if app_page == "Bereitstellung einlesen":
                                         "message":"IMPORT GESTOPPT – " + check["message"]})
                         continue
                     added = save_rows(rows)
+                    outside = sum(
+                        1 for r in rows
+                        if r.get("lat") is not None and r.get("lon") is not None
+                        and not koordinaten_plausibel(r.get("lat"), r.get("lon"))
+                    )
+                    if outside:
+                        check = dict(check, message=check["message"] + (
+                            f" ⚠️ {outside} Polter haben Koordinaten außerhalb von Bayern/Österreich – "
+                            "bitte unter „Polter verwalten“ prüfen."
+                        ))
                     if added == 0:
                         results.append({"filename":f.name,"state":"duplicate",
                                         "message":check["message"] + " Bereits vollständig vorhanden (Duplikat)."})
@@ -3653,7 +3710,7 @@ if app_page == "Bereitstellung einlesen":
                         results.append({"filename":f.name,"state":"warning",
                                         "message":check["message"] + f" {added} neu gespeichert, {len(rows)-added} bereits vorhanden."})
                     else:
-                        results.append({"filename":f.name,"state":"success",
+                        results.append({"filename":f.name,"state":"warning" if outside else "success",
                                         "message":check["message"] + f" {added} Polter gespeichert."})
                 except Exception as exc:
                     results.append({"filename":f.name,"state":"error",
@@ -3975,6 +4032,28 @@ if app_page == "Polter verwalten":
         f"{(abgefahren_counter['kubatur_fm_original'].fillna(0) - abgefahren_counter['kubatur_fm_aktuell'].fillna(0)).sum():,.1f}"
     )
 
+
+    # Bereits gespeicherte Polter mit vertauschten Koordinaten (Pin in Afrika)
+    # erkennen und auf Knopfdruck richtigstellen.
+    swapped_mask = pd.Series(
+        [koordinaten_vertauscht(a, b) for a, b in zip(df["lat"], df["lon"])],
+        index=df.index, dtype=bool
+    ) if not df.empty else pd.Series(dtype=bool)
+    swapped = df[swapped_mask]
+    if not swapped.empty:
+        with st.container(border=True):
+            st.warning(
+                f"📍 {len(swapped)} gespeicherte Polter haben vertauschte Koordinaten "
+                "(Breiten- und Längengrad verdreht – der Pin liegt deshalb in Afrika)."
+            )
+            st.caption(", ".join(
+                sorted({f"{_txt(b)} ({_txt(l)})" for b, l in zip(swapped["bereitstellung"], swapped["lieferant"])})
+            ))
+            if st.button("Koordinaten automatisch korrigieren", type="primary", key="fix_swapped_coords"):
+                for rec in swapped[["id", "lat", "lon"]].to_dict(orient="records"):
+                    update_polter_coordinates(rec["id"], rec["lon"], rec["lat"])
+                st.success(f"✅ {len(swapped)} Polter korrigiert.")
+                st.rerun()
 
     with st.container(border=True):
         st.subheader("2. Karte")
