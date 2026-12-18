@@ -138,7 +138,10 @@ def parse_wbv_wasserburg(pages, filename):
         r"(?P<key>\d{6,9}/\d+/\d+)\s+"
         r"(?P<holzart>[A-Za-zÄÖÜäöüß]+)\s+"
         r"(?P<sortiment>.+?)\s+"
-        r"(?P<laenge>[\d,]+)\s*m\s+"
+        # Länge ist optional: neuere WBV-Belege (z. B. 26-BE2-172-1)
+        # enthalten Zeilen ganz ohne Längenangabe:
+        #   2613101/1/4 ES IL 32,000 RM 22,400 FM
+        r"(?:(?P<laenge>[\d,]+)\s*m\s+)?"
         r"(?:(?P<stueck>\d+)\s*Stk\s+)?"
         # UF/RF: rein technische Zwischenwerte, nicht speichern.
         r"(?:(?:\d+[.,]\d+)\s+(?:\d+[.,]\d+)\s+)?"
@@ -180,7 +183,7 @@ def parse_wbv_wasserburg(pages, filename):
 
             holzart=m.group("holzart").strip(),
             sortiment=sortiment,
-            laenge_m=n(m.group("laenge")),
+            laenge_m=n(m.group("laenge")) if m.group("laenge") else None,
             stueck=int(m.group("stueck")) if m.group("stueck") else None,
             einheit="RM / FM",
 
@@ -1051,6 +1054,15 @@ def extract_fraechter_from_filename(filename):
     if m:
         carrier = m.group(1).strip()
         if carrier:
+            return carrier
+
+    # Name nach letztem Unterstrich:
+    # 26-BE2-172-1_Soller -> Soller
+    # "Kaindl" ist der Käufer, kein Frächter, und wird daher ignoriert.
+    m = re.search(r"_([A-Za-zÄÖÜäöüß][A-Za-zÄÖÜäöüß&.'-]*)$", stem)
+    if m:
+        carrier = m.group(1).strip()
+        if carrier and carrier.casefold() != "kaindl":
             return carrier
 
     return ""
