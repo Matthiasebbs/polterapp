@@ -1239,6 +1239,8 @@ def pruefe_pdf_vollstaendigkeit(data, filename, rows, fmt, pages=None):
 import sqlite3
 
 import folium
+from branca.element import MacroElement
+from jinja2 import Template
 import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
@@ -1562,6 +1564,45 @@ FIELDS = [
     "einheit","lat","lon","waldort","lagerort","bemerkung","ansprechpartner",
     "zertifikat","status","interne_notiz","map_link","importiert_am","geaendert_am"
 ]
+
+class PolterDivIcon(MacroElement):
+    """
+    Eigener Kartenpin, der sein setIcon selbst mitbringt.
+
+    Hintergrund: Ab folium 0.20 erzeugt folium.DivIcon den Befehl
+    "marker.setIcon(...)" in einem separaten Element, das streamlit-folium
+    nicht mehr an die Karte überträgt. Ergebnis: Statt der eigenen Holzstapel-
+    Pins erscheinen nur die blauen Standard-Marker. Dieses Element funktioniert
+    mit alten und neuen folium-Versionen gleich.
+    """
+    _template = Template("""
+        {% macro script(this, kwargs) %}
+            {{ this._parent.get_name() }}.setIcon(L.divIcon({{ this.options|tojson }}));
+        {% endmacro %}
+    """)
+
+    def __init__(self, html, icon_size, icon_anchor, class_name="polter-div-icon"):
+        super().__init__()
+        self._name = "PolterDivIcon"
+        self.options = {
+            "html": html,
+            "iconSize": [int(icon_size[0]), int(icon_size[1])],
+            "iconAnchor": [int(icon_anchor[0]), int(icon_anchor[1])],
+            "className": class_name,
+        }
+
+
+def polter_marker(location, icon_html, icon_size, icon_anchor, tooltip=None, popup=None):
+    """folium.Marker mit eigenem Pin (versionsunabhängig)."""
+    kwargs = {}
+    if tooltip is not None:
+        kwargs["tooltip"] = tooltip
+    if popup is not None:
+        kwargs["popup"] = popup
+    marker = folium.Marker(location=location, **kwargs)
+    marker.add_child(PolterDivIcon(icon_html, icon_size, icon_anchor))
+    return marker
+
 
 def secret(name):
     try:
@@ -2580,15 +2621,12 @@ def private_bereitstellung_dialog():
     )
 
     if selected_lat is not None and selected_lon is not None:
-        folium.Marker(
+        polter_marker(
             [float(selected_lat), float(selected_lon)],
+            polter_pin_html("#315C46", size=42),
+            icon_size=(42, 51),
+            icon_anchor=(21, 51),
             tooltip="Gewählter Standort",
-            icon=folium.DivIcon(
-                html=polter_pin_html("#315C46", size=42),
-                icon_size=(42, 51),
-                icon_anchor=(21, 51),
-                class_name="polter-div-icon"
-            )
         ).add_to(private_map)
 
     private_map_state = st_folium(
@@ -3262,16 +3300,13 @@ def build_polter_map(pts, color_map, size=42, detailed=True, scale_markers=True)
         anteile = abfuhr_anteil_series(pts)
         for rec, anteil in zip(pts.to_dict(orient="records"), anteile.tolist()):
             supplier = _txt(rec.get("lieferant"), "")
-            folium.Marker(
-                location=[float(rec["lat"]), float(rec["lon"])],
+            polter_marker(
+                [float(rec["lat"]), float(rec["lon"])],
+                polter_pin_html(color_map.get(supplier, "#3D6B4F"), size=size, abgefahren_anteil=anteil),
+                icon_size=(icon_w, icon_h),
+                icon_anchor=(icon_w // 2, icon_h),
                 tooltip=esc(polter_tooltip_text(rec)),
                 popup=folium.Popup(polter_popup_html(rec, detailed=detailed), max_width=380),
-                icon=folium.DivIcon(
-                    html=polter_pin_html(color_map.get(supplier, "#3D6B4F"), size=size, abgefahren_anteil=anteil),
-                    icon_size=(icon_w, icon_h),
-                    icon_anchor=(icon_w // 2, icon_h),
-                    class_name="polter-div-icon"
-                ),
             ).add_to(mp)
     if scale_markers:
         mp.get_root().html.add_child(folium.Element(MARKER_SCALE_SCRIPT % mp.get_name()))
@@ -4219,19 +4254,16 @@ if app_page == "Polter verwalten":
 
         # Bereits vorhandene Standorte derselben Bereitstellung als Orientierung.
         for _, rr in same_group.iterrows():
-            folium.Marker(
+            polter_marker(
                 [float(rr["lat"]), float(rr["lon"])],
+                polter_pin_html(
+                    supplier_color_map.get(str(rr["lieferant"]), "#315C46"),
+                    size=36,
+                    abgefahren_anteil=polter_abfuhr_anteil(rr)
+                ),
+                icon_size=(36, 44),
+                icon_anchor=(18, 44),
                 tooltip=f"Bereits gesetzt: Polter {esc(_txt(rr['polter_nr']))}",
-                icon=folium.DivIcon(
-                    html=polter_pin_html(
-                        supplier_color_map.get(str(rr["lieferant"]), "#315C46"),
-                        size=36,
-                        abgefahren_anteil=polter_abfuhr_anteil(rr)
-                    ),
-                    icon_size=(36, 44),
-                    icon_anchor=(18, 44),
-                    class_name="polter-div-icon"
-                )
             ).add_to(coord_map)
 
         if isinstance(pending, dict):
